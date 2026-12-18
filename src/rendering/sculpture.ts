@@ -44,10 +44,12 @@ export class SculptureRenderer {
   private count = 0;
   private axes: THREE.LineSegments;
 
-  constructor(canvas: HTMLCanvasElement) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.setClearColor(0x000000, 1);
+  /** Group holding the sculpture marks (transformable as a whole for field alignment). */
+  readonly root = new THREE.Group();
+
+  constructor(renderer: THREE.WebGLRenderer) {
+    this.renderer = renderer;
+    this.scene.add(this.root);
     this.points = new THREE.Points(this.pointsGeo, this.pointMat);
     this.sequential = new THREE.LineSegments(this.seqGeo, this.seqMat);
     this.recurrence = new THREE.LineSegments(this.recGeo, this.recMat);
@@ -57,7 +59,7 @@ export class SculptureRenderer {
     this.selected.renderOrder = 3;
     for (const o of [this.points, this.sequential, this.recurrence, this.highlight, this.selected]) {
       o.frustumCulled = false;
-      this.scene.add(o);
+      this.root.add(o);
     }
     this.selMat.color.set(0xffffff);
     this.hlMat.color.set(0xbfbfbf);
@@ -199,10 +201,6 @@ export class SculptureRenderer {
     this.axes.scale.setScalar(size);
   }
 
-  resize(w: number, h: number): void {
-    this.renderer.setSize(w, h, false);
-  }
-
   render(camera: THREE.Camera): void {
     this.renderer.render(this.scene, camera);
   }
@@ -235,4 +233,14 @@ export function boundsOf(...arrays: Float32Array[]): THREE.Sphere {
   box.getBoundingSphere(s);
   if (s.radius < 1e-6) s.radius = 1;
   return s;
+}
+
+/** Shared WebGL renderer for every view of the lab. */
+export function createWebGLRenderer(canvas: HTMLCanvasElement): THREE.WebGLRenderer {
+  const r = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+  r.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  r.setClearColor(0x000000, 1);
+  r.shadowMap.enabled = true;
+  r.shadowMap.type = THREE.PCFShadowMap;
+  return r;
 }

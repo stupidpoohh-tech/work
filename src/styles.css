@@ -153,7 +153,8 @@ button.on { background: var(--fg); color: #000; border-color: var(--fg); }
 
 /* ── Phase 4 ─────────────────────────────────────────── */
 .grow { flex: 1; }
-.bar .segrow { min-width: 420px; }
+.bar .segrow { min-width: 300px; }
+.bar .segrow.studioswitch { min-width: 380px; }
 .bar .seg button { white-space: nowrap; }
 .bar .seg button { height: 18px; }
 .toast { top: auto; bottom: 8px; right: 10px; }
@@ -198,6 +199,18 @@ button:disabled { opacity: 0.25; cursor: default; }
 
 .timeline.hyper { grid-template-columns: auto 1fr; }
 .tl-label.angles { color: var(--fg); }
+
+/* ── Phase 5 studio ─────────────────────────────────── */
+h3.fold { cursor: pointer; user-select: none; }
+h3.fold::before { content: '▾ '; color: var(--fg3); }
+.sec.folded > h3.fold::before { content: '▸ '; }
+.sec.folded > :not(h3) { display: none !important; }
+.sec.folded h3 { margin-bottom: 0; }
+textarea.other { width: 100%; height: 54px; resize: vertical; background: var(--bg2); color: var(--fg); border: 1px solid var(--line); font: inherit; font-size: 11px; padding: 4px; box-sizing: border-box; }
+.splitline { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--line); pointer-events: none; }
+.splitlabel { position: absolute; bottom: 30px; color: var(--fg2); font-size: 10px; pointer-events: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.splitlabel.a { left: 10px; }
+.splitlabel.b { left: calc(50% + 10px); }
 
 /* ── compact layouts (phones, small tablets) ─────────── */
 .mtabs { display: none; }
@@ -245,7 +258,9 @@ button { white-space: nowrap; }
   .hud { font-size: 10px; }
   .hud.bottom { left: 8px; right: 8px; bottom: 6px; }
   .inspector { background: rgba(0, 0, 0, 0.9); right: 6px; top: 26px; font-size: 9px; max-width: calc(100% - 12px); max-height: calc(100% - 60px); overflow: auto; }
-  .hud.top { right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hud.top { right: 8px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+  .bar .segrow.studioswitch { min-width: 0; flex-basis: 100%; }
+  .splitlabel { font-size: 9px; }
   .toast { bottom: auto; top: 30px; left: 8px; right: 8px; white-space: normal; }
 
   .timeline { grid-template-columns: 1fr; gap: 6px; padding: 6px 8px; }

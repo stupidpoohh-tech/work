@@ -14,6 +14,11 @@ export type ChangeScope =
   | 'hyperRotation'
   | 'hyperProjection'
   | 'hyperInspector'
+  | 'studio'
+  | 'field'
+  | 'surface'
+  | 'shadow'
+  | 'input'
   | 'all';
 
 type Listener = (scopes: Set<ChangeScope>) => void;

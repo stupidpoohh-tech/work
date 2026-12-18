@@ -122,3 +122,68 @@ xyz, mask, hidden = project(rot4)
 **Information Loss Inspector** (화면 우상단): 문자 수, 서로 다른 문자 수, 4D 좌표 수, 서로 다른 4D 좌표 수, 투영 차원, 제외 축, 범위 밖 점 수, 중첩 점 수와 기준 허용오차, 회전 순서 차이. 중첩은 허용오차 크기의 셀로 양자화해 같은 셀에 2점 이상 있는 경우이며, 공간적 측정일 뿐 정보이론적 손실량이 아닙니다. 점을 클릭하면 원본 index·S·C·R·D, 정규화·회전 좌표, 같은 셀에 겹친 단위 목록이 하단에 표시됩니다.
 
 **기타**: `freeze`(자동 회전을 멈추고 현재 형태 유지), `● rec`(관측 화면 WebM 녹화), `png`.
+
+## Phase 5 · Shader & Material Transformation
+
+상단의 `geometry / shader / surface / projection` 스튜디오 모드는 Phase 1–4의 출력(xyz + 범위 밖 마스크)을 공통 입력으로 받습니다. 4D 회전·투영, 3D 변형(t), 인코딩은 그대로 유지되며, Phase 5 계층(`src/studio/studioLayer.ts`)은 그 좌표를 읽기만 하고 수정하지 않습니다. 셰이더는 vertex / fragment / uniform / attribute / render target을 분리해 두었습니다(`src/shader/glsl.ts`, `materials.ts`, `fieldEngine.ts`, `src/surface/surfaceMaterial.ts`).
+
+```
+xyz, mask ──splat──▶ raw density (float RT, ONE/ONE 가산) ──max 축약──▶ 1×1 max
+encoding S, prev ──data texture──▶ recurrence (픽셀 단위 계산) ──▶ raw
+raw ──tone(정규화·log·노출·대비·임계)──▶ tone ──Gaussian blur──▶ smooth
+tone ─▶ Density / Contour 표시      smooth ─▶ Relief 변위 · Perforation 마스크
+```
+
+### 모드별 수학 규칙
+
+| 모드 | 규칙 |
+|---|---|
+| Density | 투영 평면(XY·XZ·ZY) 위에서 점마다 biweight 커널 K(d) = s·(1 − d²/h²)², d < h를 **가산**합니다(알파 합성 아님). h = 반경 × 해상도. 정규화: 텍스트별(필드 최대값) 또는 고정 기준값(텍스트 간 공유). linear v = raw/ref, log v = ln(1+raw)/ln(1+ref). 이후 v·2^exposure, ½ 중심 대비, [0,1] 절단, 임계값 미만은 0. |
+| Recurrence | M(i,j) = [Sᵢ = Sⱼ]. previous: prev(i)=j 또는 prev(j)=i. interval: 동일하면서 d_min ≤ \|i−j\| ≤ d_max. N-gram: k < N 전체에서 S_{i+k} = S_{j+k}. 공백·문장부호를 포함합니다. 행렬은 저장하지 않고 픽셀마다 인코딩 텍스처에서 계산합니다. 한 픽셀이 c > 1 셀을 덮으면 k×k(k = min(16, ⌈c⌉)) 표본의 블록 평균을 쓰며, 방식과 해상도는 HUD에 표시됩니다(c ≤ 1이면 정확값). |
+| Contour | 개수 모드는 Δ = (1−t)/(n+1), 간격 모드는 Δ = interval로 하고 등치선 레벨을 t + kΔ에 둡니다. f = (v−t)/Δ가 정수에서 선 두께/2 화면 픽셀 이내이면 선입니다(fwidth). 노이즈는 넣지 않습니다. continuous는 필드 회색과 선, discrete는 선만 표시합니다. |
+| Relief | z(u,v) = height · size · progress · h(u,v)이며, h는 smooth 필드(반전 가능)입니다. 버텍스 셰이더에서 변위시키고, 법선은 중심 차분 n = normalize(−∂z/∂x, −∂z/∂y, 1)로 구합니다. 그림자 깊이 재질도 같은 변위를 씁니다. |
+| Crease | **segment** 규칙: 텍스트를 K+1 구간으로 나누고, 패널 폭은 1 + 새 문자 수에 비례합니다. 접힘각 θ_k = angle·(r_{k+1} − r̄)/max\|r − r̄\|이며, r은 구간 내 반복 비율입니다. **recurrence** 규칙: R이 큰 K개 반복쌍의 (prev+i)/2 위치에 접힘선을 두고, θ = ±angle·R/R_max로 하되 부호는 S의 홀짝으로 정합니다. 강체 아코디언 접기이며 방향 각 α = Σθ_k·progress입니다. |
+| Perforation | region: s ≥ mix(1, threshold, progress) 영역의 프래그먼트를 버립니다. hole grid: 셀 중심 값 v ≥ threshold이면 반지름 ½·cell·√v·progress의 구멍을 냅니다. 가장자리 대비는 절단선 2px 띠의 명도를 조정합니다. 두께 미리보기는 오프셋된 두 번째 층입니다. |
+| Shadow | directional 또는 point 광원을 방위각·고도·거리(바운딩 반지름 배수)로 배치합니다. 수신면은 floor / back / side / all이며, 그림자 대비는 ShadowMaterial의 불투명도입니다. shadow only 모드에서는 입체를 색·깊이 쓰기 없이 그림자에만 참여시킵니다. 입체는 점 위치의 큐브(반지름의 %) 또는 Relief/Crease/Perforation 면입니다. 광원은 패널에서만 바뀌며 카메라와 무관합니다. |
+
+### 비교 (A/B/C/D)
+- A: 원문.
+- B: mulberry32(seed) + Fisher–Yates 셔플. 문자 빈도가 정확히 같고 같은 seed에서 재현됩니다.
+- C: 다른 텍스트.
+- D: 인공 반복(periodic / Zimin / Fibonacci word / single). 길이 0은 A와 같은 길이를 뜻합니다.
+
+분할 화면의 두 뷰는 형태 변수(배열·매핑·t·4D 정규화 설정·각도·순서·투영)와 색상을 항상 공유합니다. 카메라는 동기화하거나 독립(각 절반에서 드래그)으로 둘 수 있습니다. 정규화 기준을 공유하면 두 번째 뷰가 A의 4D 통계, A의 필드 영역, A의 필드 최대값(고정 기준)을 씁니다. `field difference`는 두 정규화 필드의 평균·최대 |Δ|를 보여 줍니다.
+
+### 저장 · 재현
+실험 JSON에 `studio` 전체(모드, 입력, 필드·행렬·등치선·표면·그림자 파라미터, 진행도)가 카메라·4D 설정과 함께 저장됩니다. 같은 텍스트와 같은 JSON에서 같은 이미지가 나옵니다(검증: 8개 모드 상태에서 저장 → 불러오기 후 픽셀 일치). `png`는 화면을, `field PNG`는 정규화 필드를 고유 해상도로 내보냅니다.
+
+### 대체 경로 · 자원
+- float 렌더 타깃이 없거나 커널 크기가 GPU 점 크기 한계를 넘으면 같은 식을 CPU에서 계산합니다(half-float 텍스처). 사용 경로와 이유는 HUD에 표시됩니다.
+- float blending이 없으면 half-float로 누적합니다(상대 오차 약 10⁻³).
+- 해상도, 그림자 맵, 표면 격자가 바뀌면 이전 GPU 자원을 해제합니다. 비교를 끄면 두 번째 필드 엔진도 해제합니다.
+
+### 검증 결과 (swiftshader 소프트웨어 GL)
+- GPU density와 CPU 기준의 최대 상대 오차: 3×10⁻⁶.
+- GPU 반복 행렬과 CPU의 차이: 0.
+- ABBA와 가나나가의 렌더 타깃 및 화면 이미지: 동일.
+- ABAB/AABB(같은 길이, 다른 배열): 다름.
+- 셔플 결과(10,573자): 빈도 동일, 순서 상이, 필드 평균 |Δ| 0.19.
+- 10k자 모드 전환 후 인코딩 해시: 불변.
+- 모드 전환을 27회 반복한 뒤 geometries/textures: 11/18에서 유지.
+- 카메라를 이동한 뒤 원위치하면 화면이 픽셀 단위로 같고, 광원 위치는 변하지 않습니다. 광원 방위를 바꾸면 화면이 바뀝니다.
+- CPU 대체 경로와 GPU 톤의 차이: 5×10⁻⁴ 이하.
+- Phase 1–4 회귀 스크립트: 통과.
+
+### 한계
+- Perforation은 프래그먼트 마스크이며 실제 메시가 아닙니다. 절단면 벽, 두께가 있는 입체, 내보내기용 형상은 Phase 6의 범위입니다.
+- Crease는 절차적 강체 접기입니다. 자기 충돌, 종이 늘어남, 평탄 접기 가능성(Kawasaki/Maekawa 조건)은 검사하지 않습니다.
+- Relief의 정밀도는 필드 해상도와 표면 격자에 묶여 있습니다. 작은 커널과 높은 높이 배율은 계단 또는 뾰족한 형태를 만들 수 있습니다(smoothing으로 완화).
+- 3D 변형 모드의 정규화 공유는 매핑 정규화가 fixed일 때만 완전합니다. linear/log는 텍스트별 범위를 씁니다.
+- 반복 행렬의 블록 평균은 축당 16표본 상한이 있는 표본 평균입니다. 매우 큰 n에서 축소 화면은 근사이며, 창(i₀, j₀, span)을 좁히면 정확해집니다.
+- 그림자 해상도는 그림자 맵 크기와 수신면 범위에 따라 정해집니다.
+
+### 후속 개발 가능성
+- smooth 필드에서 높이맵 메시를 추출하고 STL/OBJ로 내보내기. 버텍스 변위 식이 CPU에서도 그대로 재현 가능하도록 분리되어 있습니다.
+- Perforation 임계 등치선에서 marching squares로 실제 윤곽을 뽑고, 두께를 주어 압출하기.
+- Crease 접힘선 목록(위치·각도)을 재단 도면(SVG)으로 내보내고 평탄 접기 조건 검사하기.
+- 하나의 입체와 여러 광원·수신면에서 얻은 그림자 이미지 세트를 일괄 내보내기.

@@ -5,7 +5,7 @@ import { visibleUnit } from './encoding/text';
 import { computeStructure } from './mapping';
 import { advance, getEasing, interpolatePositions, verifyTransformation } from './transformation';
 import { Observer } from './projection';
-import { SculptureRenderer, boundsOf, computeColors } from './rendering';
+import { SculptureRenderer, boundsOf, computeColors, createWebGLRenderer } from './rendering';
 import { downloadText, encodingToCSV, encodingToJSON, parseExperiment, pickTextFile, serializeExperiment, textHash } from './export';
 import { AXES, DEFAULT_ORDER, HyperEngine, PROJECTION_CYCLE, advanceRotation, coincidentWith, measureOverlap } from './hyper';
 import type { OverlapResult, ProjectionResult } from './hyper';
@@ -21,6 +21,18 @@ import { buildHyperTransport } from './ui/hyperTransport';
 import { drawNormalization } from './ui/normPlot';
 import { h, segmented } from './ui/controls';
 import { SAMPLES } from './ui/samples';
+import type { StudioMode } from './state/config';
+import { detectCapabilities, describeCapabilities } from './shader/capabilities';
+import { StudioLayer } from './studio/studioLayer';
+import type { FieldOverride } from './studio/studioLayer';
+import { GeometryPipeline } from './studio/geometryPipeline';
+import { resolveInput } from './compare/inputs';
+import type { InputKind } from './compare/inputs';
+import { buildStudioPanel } from './ui/studioPanel';
+import { buildSurfaceTransport } from './ui/surfaceTransport';
+import { advance as advancePlayback } from './transformation/player';
+import { autoDomain, densityCPU } from './shader/fieldMath';
+import { fullWindow, matrixCPU } from './shader/recurrenceMath';
 
 /**
  * Controller. Two laboratory modes share encoding, rendering and observation:
@@ -32,6 +44,14 @@ import { SAMPLES } from './ui/samples';
  *         ─rotation M (per frame, from angles)→ rot4 ─4D projection→ xyz + mask ─rendering→ GPU
  *
  * Observation (3D camera) is independent of both pipelines.
+ *
+ * Phase 5 studio (StudioLayer) reads the xyz + mask of either pipeline and
+ * derives fields, matrices, surfaces and shadows from it without modifying it:
+ *    geometry   Phase 1–4 as is
+ *    shader     density field / recurrence matrix / contour
+ *    surface    relief / crease / perforation (fragment mask)
+ *    projection shadows of a solid on receiver planes (light ≠ camera)
+ * A comparison view runs the same pipeline (GeometryPipeline) on input B/C/D.
  */
 export function startApp(root: HTMLElement): void {
   const store = new Store(SAMPLES[0].text, defaultConfig());
@@ -42,12 +62,16 @@ export function startApp(root: HTMLElement): void {
   const rightTransform = h('div', { class: 'modebox' });
   const rightHyper = h('div', { class: 'modebox' });
   const rightCommon = h('div', { class: 'modebox' });
-  right.append(rightTransform, rightHyper, rightCommon);
+  const rightStudio = h('div', { class: 'modebox' });
+  right.append(rightStudio, rightTransform, rightHyper, rightCommon);
   const canvas = h('canvas', { class: 'view' });
   const hudTop = h('div', { class: 'hud top' });
   const hudSel = h('div', { class: 'hud bottom' });
   const inspector = h('div', { class: 'inspector' });
-  const stage = h('main', { class: 'stage' }, canvas, hudTop, hudSel, inspector);
+  const splitLabelA = h('div', { class: 'splitlabel a' });
+  const splitLabelB = h('div', { class: 'splitlabel b' });
+  const splitLine = h('div', { class: 'splitline' });
+  const stage = h('main', { class: 'stage' }, canvas, splitLine, splitLabelA, splitLabelB, hudTop, hudSel, inspector);
   const modeSwitch = segmented<LabMode>({
     label: '',
     options: [
@@ -57,12 +81,25 @@ export function startApp(root: HTMLElement): void {
     get: () => store.config.mode,
     set: (v) => store.update('mode', (c) => (c.mode = v)),
   });
+  const studioSwitch = segmented<StudioMode>({
+    label: '',
+    options: [
+      { value: 'geometry', label: 'geometry' },
+      { value: 'shader', label: 'shader' },
+      { value: 'surface', label: 'surface' },
+      { value: 'projection', label: 'projection' },
+    ],
+    get: () => store.config.studio.mode,
+    set: (v) => store.update('studio', (c) => (c.studio.mode = v)),
+  });
+  studioSwitch.el.classList.add('studioswitch');
   const header = h(
     'header',
     { class: 'bar' },
     h('span', { class: 'title' }, 'f(r,o)m'),
     h('span', { class: 'sub' }, 'text → encoding → space → transformation → observation'),
     h('span', { class: 'grow' }),
+    studioSwitch.el,
     modeSwitch.el,
   );
   const bottom = h('footer', { class: 'panel bottom' });
@@ -92,9 +129,26 @@ export function startApp(root: HTMLElement): void {
   });
 
   // ── engines ──
-  const renderer = new SculptureRenderer(canvas);
+  const webgl = createWebGLRenderer(canvas);
+  const renderer = new SculptureRenderer(webgl);
+  const caps = detectCapabilities(webgl);
+  const studio = new StudioLayer(webgl, caps, renderer.scene, renderer.root);
   const observer = new Observer(canvas);
+  /** Camera of the second view when camera sync is off. */
+  const observer2 = new Observer(canvas);
+  observer2.controls.enabled = false;
   const hyper = new HyperEngine();
+  // comparison view (created on first use)
+  let second: { pipe: GeometryPipeline; sculpture: SculptureRenderer; studio: StudioLayer | null; colors: Float32Array } | null = null;
+  let p5Dirty = true;
+  let secondTextDirty = true;
+  let reframe = false;
+  let surfacePlaying = false;
+  let surfaceDir: 1 | -1 = 1;
+  const S = () => store.config.studio;
+  const comparing = () => S().input.compare;
+  const inputSettings = () => S().input;
+  const resolveKind = (k: InputKind) => resolveInput(k, store.text, inputSettings());
   let enc: EncodedText = encodeText(store.text, store.config.encoding);
   let fromPos: Float32Array = new Float32Array(0);
   let toPos: Float32Array = new Float32Array(0);
@@ -110,6 +164,21 @@ export function startApp(root: HTMLElement): void {
     dirty = true;
     if (store.config.hyper.projection.kind === '4d-3d-2d') inspectorDirty = true;
   };
+  observer2.onChange = () => (dirty = true);
+  // With split view and independent cameras, a drag/wheel steers the camera of the half it starts in.
+  const routePointer = (e: PointerEvent | WheelEvent) => {
+    if (!comparing() || S().input.syncCamera) {
+      observer.controls.enabled = true;
+      observer2.controls.enabled = false;
+      return;
+    }
+    const r = canvas.getBoundingClientRect();
+    const right = e.clientX - r.left > r.width / 2;
+    observer.controls.enabled = !right;
+    observer2.controls.enabled = right;
+  };
+  stage.addEventListener('pointerdown', routePointer, true);
+  stage.addEventListener('wheel', routePointer, true);
 
   const isHyper = () => store.config.mode === 'hyper4d';
   /** Coordinates currently drawn (for picking, HUD, bounds). */
@@ -137,7 +206,7 @@ export function startApp(root: HTMLElement): void {
   });
 
   const exportPNG = () => {
-    renderer.render(observer.camera);
+    renderAll();
     const a = document.createElement('a');
     a.href = canvas.toDataURL('image/png');
     a.download = `observation-${textHash(store.text)}-${Date.now()}.png`;
@@ -203,11 +272,203 @@ export function startApp(root: HTMLElement): void {
 
   const timeline = buildTimeline(store);
   const hyperTransport = buildHyperTransport(store, { toggleRecord: () => toggleRecord(), snapshot: exportPNG });
-  bottom.append(timeline.el, hyperTransport.el);
+  const studioPanel = buildStudioPanel(rightStudio, store, {
+    unitCount: () => enc.count,
+    lockFieldReference: () => {
+      if (!StudioLayer.sourceOf(S())) return;
+      const m = studio.field.readMax();
+      store.update('field', (c) => {
+        c.studio.field.normalization = 'fixed';
+        c.studio.field.reference = Math.max(1e-6, +m.toPrecision(6));
+      });
+      flash(`fixed reference = ${m.toPrecision(6)} (current field maximum)`);
+    },
+    measureDifference: () => measureDifference(),
+    exportFieldPNG: () => exportFieldPNG(),
+    fullMatrix: () =>
+      store.update('field', (c) => {
+        c.studio.recurrence.i0 = 0;
+        c.studio.recurrence.j0 = 0;
+        c.studio.recurrence.span = 0;
+      }),
+  });
+  const surfaceTransport = buildSurfaceTransport(store, {
+    toggle: () => {
+      if (!surfacePlaying && S().progress >= 1 && surfaceDir > 0) S().progress = 0;
+      surfacePlaying = !surfacePlaying;
+      surfaceTransport.setPlaying(surfacePlaying);
+    },
+    snapshot: () => exportPNG(),
+    setProgress: (v) => setProgress(v),
+  });
+  bottom.append(timeline.el, hyperTransport.el, surfaceTransport.el);
 
+  /** Transformation progress of surfaces: only a uniform changes (no field recomputation). */
+  const setProgress = (v: number) => {
+    S().progress = Math.min(1, Math.max(0, v));
+    studio.setProgress(S().progress);
+    second?.studio?.setProgress(S().progress);
+    surfaceTransport.refresh();
+    dirty = true;
+  };
+
+  const usesSurface = () => S().mode === 'surface' || (S().mode === 'projection' && S().shadow.target !== 'geometry');
+
+  // ── Phase 5: comparison view ──
+  const ensureSecond = () => {
+    if (!second) second = { pipe: new GeometryPipeline(), sculpture: new SculptureRenderer(webgl), studio: null, colors: new Float32Array(0) };
+    if (!second.studio) second.studio = new StudioLayer(webgl, caps, second.sculpture.scene, second.sculpture.root);
+    return second;
+  };
+  const releaseSecond = () => {
+    if (!second?.studio) return;
+    second.studio.dispose();
+    second.studio = null;
+  };
+
+  /** Shared normalization basis for the second view (primary statistics / field maximum). */
+  const fieldOverride = (): FieldOverride | null => {
+    if (!S().input.syncNormalization) return null;
+    const src = StudioLayer.sourceOf(S());
+    if (!src) return null;
+    return {
+      domain: src === 'density' && S().field.bounds === 'auto' ? { ...studio.domain } : null,
+      reference: S().field.normalization === 'auto' ? studio.field.readMax() : null,
+    };
+  };
+
+  const updateSecond = () => {
+    const sc = ensureSecond();
+    const c = store.config;
+    if (secondTextDirty) {
+      if (sc.pipe.setText(resolveKind(S().input.secondary), c.encoding.n)) {
+        sc.sculpture.setTopology(sc.pipe.enc.count, sc.pipe.enc.prev);
+        sc.colors = new Float32Array(sc.pipe.enc.count * 3);
+      }
+      sc.pipe.structures(c);
+      secondTextDirty = false;
+    }
+    sc.pipe.normalize(c, S().input.syncNormalization ? hyper.ownStats : null);
+    sc.pipe.frame(c, store.compareDefaultOrder ? DEFAULT_ORDER : c.hyper.rotation.order);
+    sc.sculpture.setPositions(sc.pipe.pos);
+    sc.sculpture.setMask(sc.pipe.mask);
+    const r = c.rendering;
+    sc.sculpture.setMode(r.mode);
+    sc.sculpture.setStyle(r.pointSize, r.pointOpacity, r.lineOpacity);
+    const res = sc.pipe.result;
+    const hidden = isHyper() && res ? { hidden: sc.pipe.hyper.proj.hidden, hiddenCount: (res.excluded.length === 2 ? 2 : 1) as 1 | 2, mask: sc.pipe.mask } : null;
+    computeColors(r.color, r.palette, sc.pipe.enc, sc.colors, hidden);
+    sc.sculpture.setColors(sc.colors);
+    sc.studio!.update(c, { enc: sc.pipe.enc, pos: sc.pipe.pos, mask: sc.pipe.mask }, fieldOverride());
+  };
+
+  const inputLabel = (k: InputKind, e: EncodedText) => {
+    const name = { A: 'A original', B: `B shuffle · seed ${S().input.shuffleSeed}`, C: 'C other text', D: `D ${S().input.artificial.pattern}` }[k];
+    return `${name} · ${e.count} units · ${e.distinct.length} distinct`;
+  };
+
+  const updateSplitUI = () => {
+    const on = comparing();
+    splitLabelA.style.display = splitLabelB.style.display = splitLine.style.display = on ? '' : 'none';
+    splitLabelA.textContent = inputLabel(S().input.primary, enc);
+    if (on && second) splitLabelB.textContent = `${inputLabel(S().input.secondary, second.pipe.enc)}${S().input.syncCamera ? '' : ' · own camera'}${S().input.syncNormalization ? ' · shared basis' : ' · own basis'}`;
+  };
+
+  /** Render one or two views (scissor halves of the same canvas). */
+  function renderAll(): void {
+    const w = canvas.width;
+    const hgt = canvas.height;
+    const pr = webgl.getPixelRatio();
+    if (!comparing() || !second) {
+      webgl.setScissorTest(false);
+      webgl.setViewport(0, 0, w / pr, hgt / pr);
+      renderer.render(observer.camera);
+      return;
+    }
+    const half = Math.floor(w / 2 / pr);
+    const full = w / pr;
+    webgl.setScissorTest(true);
+    webgl.setViewport(0, 0, half, hgt / pr);
+    webgl.setScissor(0, 0, half, hgt / pr);
+    renderer.render(observer.camera);
+    webgl.setViewport(half, 0, full - half, hgt / pr);
+    webgl.setScissor(half, 0, full - half, hgt / pr);
+    second.sculpture.render(S().input.syncCamera ? observer.camera : observer2.camera);
+    webgl.setScissorTest(false);
+    webgl.setViewport(0, 0, full, hgt / pr);
+  }
+
+  const measureDifference = (): string => {
+    if (!comparing() || !second?.studio) return 'enable split view comparison first';
+    if (!StudioLayer.sourceOf(S())) return 'the current mode uses no field (shader / surface modes)';
+    const a = studio.field.readTone();
+    const b = second.studio.field.readTone();
+    if (a.length !== b.length) return 'field resolutions differ';
+    let sum = 0;
+    let max = 0;
+    let sa = 0;
+    let sb = 0;
+    for (let i = 0; i < a.length; i++) {
+      const d = Math.abs(a[i] - b[i]);
+      sum += d;
+      if (d > max) max = d;
+      sa += a[i];
+      sb += b[i];
+    }
+    return `mean |Δ| ${(sum / a.length).toFixed(5)} · max |Δ| ${max.toFixed(4)} · mean A ${(sa / a.length).toFixed(4)} · B ${(sb / b.length).toFixed(4)} · ${Math.round(Math.sqrt(a.length))}² px`;
+  };
+
+  const exportFieldPNG = () => {
+    if (!StudioLayer.sourceOf(S())) return;
+    const v = studio.field.readTone();
+    const res = studio.field.res;
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = res;
+    const ctx = cv.getContext('2d')!;
+    const img = ctx.createImageData(res, res);
+    const inv = S().field.invert;
+    for (let y = 0; y < res; y++)
+      for (let x = 0; x < res; x++) {
+        const g = Math.round(255 * Math.min(1, Math.max(0, inv ? 1 - v[y * res + x] : v[y * res + x])));
+        const o = 4 * ((res - 1 - y) * res + x);
+        img.data[o] = img.data[o + 1] = img.data[o + 2] = g;
+        img.data[o + 3] = 255;
+      }
+    ctx.putImageData(img, 0, 0);
+    const a = document.createElement('a');
+    a.href = cv.toDataURL('image/png');
+    a.download = `field-${StudioLayer.sourceOf(S())}-${textHash(store.text)}-${res}.png`;
+    a.click();
+  };
+
+  /** Recompute Phase 5 layers of both views (called from the frame loop when dirty). */
+  const updatePhase5 = () => {
+    studio.update(store.config, { enc, pos: shown(), mask: shownMask() });
+    if (comparing()) updateSecond();
+    updateSplitUI();
+    if (reframe) {
+      reframe = false;
+      fitBounds();
+      const m = S().mode;
+      if (m === 'geometry') {
+        if (!cameraLocked) observer.fit();
+      } else if (!cameraLocked) {
+        observer.setView(m === 'shader' ? 'front' : 'iso');
+        observer2.setPose(observer.getPose());
+      }
+    }
+    p5Dirty = false;
+    dirty = true;
+    updateHud();
+  };
+
+  let primaryText = '';
   // ── Phase 1–3 computation ──
   const recomputeEncoding = () => {
-    enc = encodeText(store.text, store.config.encoding);
+    enc = encodeText(resolveKind(S().input.primary), store.config.encoding);
+    primaryText = enc.raw;
+    secondTextDirty = true;
+    p5Dirty = true;
     renderer.setTopology(enc.count, enc.prev);
     curPos = new Float32Array(enc.count * 3);
     colors = new Float32Array(enc.count * 3);
@@ -223,6 +484,7 @@ export function startApp(root: HTMLElement): void {
     const tr = store.config.transformation;
     fromPos = computeStructure(enc, tr.from, store.config.mapping);
     toPos = computeStructure(enc, tr.to, store.config.mapping);
+    secondTextDirty = true;
   };
 
   const interpolate = () => {
@@ -233,6 +495,7 @@ export function startApp(root: HTMLElement): void {
     const v = verifyTransformation(enc.count, fromPos, toPos, curPos);
     timeline.setVerification(`units ${enc.count} → ${v.units} · index preserved ${v.ok ? '✓' : '✗'}`, v.ok);
     dirty = true;
+    p5Dirty = true;
   };
 
   // ── Phase 4 computation ──
@@ -244,6 +507,7 @@ export function startApp(root: HTMLElement): void {
     if (store.config.rendering.color === 'hidden') applyColors();
     inspectorDirty = true;
     dirty = true;
+    p5Dirty = true;
   };
 
   const applyColors = () => {
@@ -254,6 +518,7 @@ export function startApp(root: HTMLElement): void {
     computeColors(r.color, r.palette, enc, colors, hidden);
     renderer.setColors(colors);
     dirty = true;
+    p5Dirty = true;
   };
 
   const applyRendering = () => {
@@ -265,6 +530,12 @@ export function startApp(root: HTMLElement): void {
 
   /** Camera framing bounds for the current mode (excluded points ignored). */
   const fitBounds = () => {
+    if (S().mode !== 'geometry') {
+      observer.setBounds(studio.bounds(S()));
+      observer2.setBounds(studio.bounds(S()));
+      updateAxes();
+      return;
+    }
     if (isHyper()) {
       const mask = shownMask();
       if (!mask) observer.setBounds(boundsOf(hyper.proj.pos));
@@ -286,7 +557,7 @@ export function startApp(root: HTMLElement): void {
   /** Camera constraints of the 4D projection kind (direct 2D locks the camera to the plane). */
   let cameraLocked = false;
   const applyCameraConstraints = () => {
-    const lock = isHyper() && store.config.hyper.projection.kind === '4d-2d';
+    const lock = isHyper() && store.config.hyper.projection.kind === '4d-2d' && (S().mode === 'geometry' || S().mode === 'shader');
     if (lock && !cameraLocked) {
       observer.setProjection('orthographic');
       fitBounds();
@@ -372,6 +643,11 @@ export function startApp(root: HTMLElement): void {
       const tr = store.config.transformation;
       hudTop.textContent = `t ${(tr.t * 100).toFixed(1)}%   ${store.config.observation.projection}   N=${enc.n}`;
     }
+    if (S().mode !== 'geometry') {
+      const r = canvas.getBoundingClientRect();
+      const agg = studio.displayAggregation(observer.camera, comparing() ? r.width / 2 : r.width, r.height);
+      hudTop.textContent += `\n${S().mode.toUpperCase()} · ${studio.info}${agg ? `\n${agg}` : ''}\n${describeCapabilities(caps)}`;
+    }
     const pos = shown();
     if (selected >= 0 && selected < enc.count) {
       const i = selected;
@@ -410,9 +686,15 @@ export function startApp(root: HTMLElement): void {
     const hy = isHyper();
     rightTransform.style.display = hy ? 'none' : '';
     rightHyper.style.display = hy ? '' : 'none';
-    timeline.el.style.display = hy ? 'none' : '';
-    hyperTransport.el.style.display = hy ? '' : 'none';
+    const surf = usesSurface();
+    timeline.el.style.display = hy || surf ? 'none' : '';
+    hyperTransport.el.style.display = hy && !surf ? '' : 'none';
+    surfaceTransport.el.style.display = surf ? '' : 'none';
     modeSwitch.refresh();
+    studioSwitch.refresh();
+    studioPanel.refresh();
+    surfaceTransport.refresh();
+    updateSplitUI();
   };
 
   /** Recompute everything for the current mode. */
@@ -431,11 +713,15 @@ export function startApp(root: HTMLElement): void {
       fitBounds();
       if (!cameraLocked) observer.fit();
     }
+    p5Dirty = true;
     updateInspector();
     updateHud();
   };
 
   function applyAll(fromFile: boolean): void {
+    surfacePlaying = false;
+    surfaceTransport.setPlaying(false);
+    if (!comparing()) releaseSecond();
     leftPanel.refresh();
     recomputeEncoding();
     recomputeStructures();
@@ -449,6 +735,15 @@ export function startApp(root: HTMLElement): void {
     else if (!cameraLocked) observer.reset();
     refreshRight();
     hyperPanel.refresh();
+    studioPanel.refresh();
+    resize();
+    if (!fromFile || !store.config.observation.camera) reframe = true;
+    updatePhase5();
+    if (fromFile && store.config.observation.camera) {
+      fitBounds();
+      observer.setPose(store.config.observation.camera);
+    }
+    observer2.setPose(observer.getPose());
     timeline.refresh();
     hyperTransport.refresh();
     redrawNormPlot();
@@ -458,6 +753,26 @@ export function startApp(root: HTMLElement): void {
   store.subscribe((scopes: Set<ChangeScope>) => {
     const has = (s: ChangeScope) => scopes.has(s) || scopes.has('all');
     const autoFit = store.config.observation.autoFit;
+    if (has('input')) {
+      if (resolveKind(S().input.primary) !== primaryText) scopes.add('encoding');
+      secondTextDirty = true;
+      p5Dirty = true;
+      if (!comparing()) releaseSecond();
+      if (!S().input.syncCamera) observer2.setPose(observer.getPose());
+      resize();
+    }
+    if (has('studio')) {
+      showModeUI();
+      applyCameraConstraints();
+      if (!usesSurface() && surfacePlaying) {
+        surfacePlaying = false;
+        surfaceTransport.setPlaying(false);
+      }
+      reframe = true;
+      p5Dirty = true;
+    }
+    if (has('field') || has('surface') || has('shadow')) p5Dirty = true;
+    if (has('studio') || has('field') || has('surface') || has('shadow') || has('input')) studioPanel.refresh();
     if (has('text') || has('encoding')) {
       recomputeEncoding();
       recomputeStructures();
@@ -489,6 +804,7 @@ export function startApp(root: HTMLElement): void {
       if (has('mapping')) observer.setBounds(boundsOf(fromPos, toPos));
     }
     if (has('rendering')) applyRendering();
+    if (has('text') || has('encoding') || has('structure') || has('mapping') || has('hyperNorm')) secondTextDirty = true;
     if (has('observation')) {
       if (!cameraLocked) observer.setProjection(store.config.observation.projection);
       inspectorDirty = true;
@@ -503,7 +819,10 @@ export function startApp(root: HTMLElement): void {
   canvas.addEventListener('pointerdown', (e) => (downAt = [e.clientX, e.clientY]));
   canvas.addEventListener('pointerup', (e) => {
     if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 3) return;
-    const rect = canvas.getBoundingClientRect();
+    if (S().mode !== 'geometry') return;
+    const full = canvas.getBoundingClientRect();
+    if (comparing() && e.clientX - full.left > full.width / 2) return;
+    const rect = comparing() ? new DOMRect(full.left, full.top, full.width / 2, full.height) : full;
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const cam = observer.camera;
@@ -530,13 +849,15 @@ export function startApp(root: HTMLElement): void {
   });
 
   // ── resize ──
-  const resize = () => {
+  function resize(): void {
     const r = stage.getBoundingClientRect();
-    renderer.resize(r.width, r.height);
-    observer.resize(r.width, r.height);
+    webgl.setSize(r.width, r.height, false);
+    const w = comparing() ? r.width / 2 : r.width;
+    observer.resize(w, r.height);
+    observer2.resize(w, r.height);
     dirty = true;
     inspectorDirty = true;
-  };
+  }
   new ResizeObserver(resize).observe(stage);
   new ResizeObserver(redrawNormPlot).observe(normCanvas);
 
@@ -546,7 +867,9 @@ export function startApp(root: HTMLElement): void {
     if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return;
     if (e.code === 'Space') {
       e.preventDefault();
-      if (isHyper()) {
+      if (usesSurface()) {
+        surfaceTransport.toggle();
+      } else if (isHyper()) {
         store.rotating = !store.rotating;
         store.emit('hyperRotation');
       } else {
@@ -629,8 +952,14 @@ export function startApp(root: HTMLElement): void {
       timeline.refresh();
       updateHud();
     }
+    if (surfacePlaying) {
+      const next = advancePlayback({ t: S().progress, playing: true, direction: surfaceDir, loop: 'pingpong', speed: 1 }, dt);
+      surfaceDir = next.direction;
+      setProgress(next.t);
+    }
+    if (p5Dirty) updatePhase5();
     if (dirty) {
-      renderer.render(observer.camera);
+      renderAll();
       dirty = false;
     }
     requestAnimationFrame(frame);
@@ -645,6 +974,40 @@ export function startApp(root: HTMLElement): void {
     toast.classList.add('on');
     clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => toast.classList.remove('on'), 3500);
+  }
+
+  // Verification hook (only with ?debug in the URL): read-backs for automated checks.
+  if (new URLSearchParams(location.search).has('debug')) {
+    (window as unknown as Record<string, unknown>).__fromLab = {
+      store,
+      studio,
+      caps,
+      webgl,
+      observer,
+      get second() {
+        return second;
+      },
+      enc: () => enc,
+      shown: () => shown(),
+      flush: () => {
+        store.flush();
+        updatePhase5();
+        renderAll();
+      },
+      render: () => renderAll(),
+      math: { densityCPU, matrixCPU, autoDomain, fullWindow },
+      /** Same path as "load experiment": serialize → parse → applyAll(true). */
+      roundTrip: () => {
+        store.config.observation.camera = observer.getPose();
+        const loaded = parseExperiment(serializeExperiment(store.text, store.config, true));
+        store.text = loaded.text ?? store.text;
+        store.config = loaded.config;
+        applyAll(true);
+        store.flush();
+        updatePhase5();
+        renderAll();
+      },
+    };
   }
 
   resize();

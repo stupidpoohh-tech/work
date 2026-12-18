@@ -23,8 +23,12 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** Panel section; clicking the title folds it to the title line. */
 export function section(title: string, ...children: (Node | null)[]): HTMLElement {
-  return h('section', { class: 'sec' }, h('h3', {}, title), ...children);
+  const head = h('h3', { class: 'fold', title: 'fold / unfold' }, title);
+  const el = h('section', { class: 'sec' }, head, ...children);
+  head.addEventListener('click', () => el.classList.toggle('folded'));
+  return el;
 }
 
 function fmt(v: number, step: number): string {

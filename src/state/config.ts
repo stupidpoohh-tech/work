@@ -4,6 +4,10 @@ import type { AxisId, PlaneId } from '../hyper/axes';
 import { DEFAULT_ORDER, isPlaneOrder } from '../hyper/axes';
 import type { Normalize4Settings, Stats4 } from '../hyper/normalize4';
 import type { Projection4Settings } from '../hyper/project4';
+import type { ArtificialPattern, InputKind } from '../compare/inputs';
+import type { DensityScale, FieldNormalization } from '../shader/fieldMath';
+import type { RecurrenceRelation } from '../shader/recurrenceMath';
+import type { CreaseRule } from '../surface/crease';
 
 export type ProjectionMode = 'perspective' | 'orthographic';
 export type RenderMode = 'points' | 'sequential' | 'recurrence' | 'combined';
@@ -52,9 +56,122 @@ export interface CameraPose {
  * Every rule and parameter that determines a result.
  * Same text + same ExperimentConfig ⇒ identical coordinates and image.
  */
+export type StudioMode = 'geometry' | 'shader' | 'surface' | 'projection';
+export type ShaderMode = 'density' | 'recurrence' | 'contour';
+export type SurfaceMode = 'relief' | 'crease' | 'perforation';
+export type FieldSource = 'density' | 'recurrence';
+export type FieldPlane = 'XY' | 'XZ' | 'ZY';
+export type SurfaceMaterial = 'matte' | 'satin' | 'gloss';
+export type ShadowTarget = 'geometry' | 'relief' | 'crease' | 'perforation';
+
+/** Phase 5: shader & material transformation. */
+export interface StudioConfig {
+  mode: StudioMode;
+  shader: ShaderMode;
+  surface: SurfaceMode;
+  input: {
+    /** Input of the main view. */
+    primary: InputKind;
+    /** Split view comparison. */
+    compare: boolean;
+    secondary: InputKind;
+    shuffleSeed: number;
+    otherText: string;
+    artificial: { pattern: ArtificialPattern; period: number; length: number };
+    syncCamera: boolean;
+    /** Shared normalization basis (4D statistics and density reference) across both views. */
+    syncNormalization: boolean;
+  };
+  field: {
+    plane: FieldPlane;
+    bounds: 'auto' | 'fixed';
+    fixedHalf: number;
+    padding: number;
+    radius: number;
+    strength: number;
+    exposure: number;
+    contrast: number;
+    threshold: number;
+    scale: DensityScale;
+    normalization: FieldNormalization;
+    reference: number;
+    resolution: number;
+    invert: boolean;
+    overlayPoints: boolean;
+  };
+  recurrence: {
+    relation: RecurrenceRelation;
+    intervalMin: number;
+    intervalMax: number;
+    ngram: number;
+    /** Observation window; span 0 = whole matrix. */
+    i0: number;
+    j0: number;
+    span: number;
+  };
+  contour: {
+    source: FieldSource;
+    spacing: 'count' | 'interval';
+    count: number;
+    interval: number;
+    width: number;
+    threshold: number;
+    style: 'continuous' | 'discrete';
+  };
+  surfaceSource: FieldSource;
+  /** Transformation progress of surface modes (flat → deformed / removal). */
+  progress: number;
+  relief: { height: number; resolution: number; smoothing: number; invert: boolean; lightAzimuth: number; lightElevation: number; material: SurfaceMaterial };
+  crease: { rule: CreaseRule; density: number; angle: number; direction: number; scale: number; resolution: number };
+  perforation: { style: 'region' | 'halftone'; threshold: number; holeScale: number; invert: boolean; edge: number; thickness: number };
+  shadow: {
+    target: ShadowTarget;
+    light: 'directional' | 'point';
+    azimuth: number;
+    elevation: number;
+    distance: number;
+    plane: 'floor' | 'back' | 'side' | 'all';
+    contrast: number;
+    shadowOnly: boolean;
+    mapSize: number;
+    cube: number;
+  };
+}
+
+export function defaultStudio(): StudioConfig {
+  return {
+    mode: 'geometry',
+    shader: 'density',
+    surface: 'relief',
+    input: {
+      primary: 'A',
+      compare: false,
+      secondary: 'B',
+      shuffleSeed: 1,
+      otherText: '',
+      artificial: { pattern: 'periodic', period: 7, length: 0 },
+      syncCamera: true,
+      syncNormalization: true,
+    },
+    field: {
+      plane: 'XY', bounds: 'auto', fixedHalf: 60, padding: 0.08, radius: 0.02, strength: 1, exposure: 0, contrast: 1, threshold: 0,
+      scale: 'log', normalization: 'auto', reference: 10, resolution: 512, invert: false, overlayPoints: false,
+    },
+    recurrence: { relation: 'full', intervalMin: 1, intervalMax: 100, ngram: 3, i0: 0, j0: 0, span: 0 },
+    contour: { source: 'density', spacing: 'count', count: 12, interval: 0.1, width: 1, threshold: 0.02, style: 'discrete' },
+    surfaceSource: 'density',
+    progress: 1,
+    relief: { height: 0.2, resolution: 256, smoothing: 0.004, invert: false, lightAzimuth: 135, lightElevation: 35, material: 'matte' },
+    crease: { rule: 'segment', density: 16, angle: 70, direction: 0, scale: 100, resolution: 256 },
+    perforation: { style: 'region', threshold: 0.35, holeScale: 0.025, invert: false, edge: 0.5, thickness: 0 },
+    shadow: { target: 'geometry', light: 'directional', azimuth: 40, elevation: 55, distance: 2.5, plane: 'floor', contrast: 0.85, shadowOnly: false, mapSize: 2048, cube: 2 },
+  };
+}
+
 export interface ExperimentConfig {
   version: 1;
   mode: LabMode;
+  studio: StudioConfig;
   encoding: { n: number };
   mapping: MappingParams;
   transformation: {
@@ -119,6 +236,7 @@ export function defaultConfig(): ExperimentConfig {
   return {
     version: 1,
     mode: 'transform3d',
+    studio: defaultStudio(),
     encoding: { n: 1 },
     mapping: {
       width: 0,
