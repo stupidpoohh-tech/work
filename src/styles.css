@@ -198,3 +198,85 @@ button:disabled { opacity: 0.25; cursor: default; }
 
 .timeline.hyper { grid-template-columns: auto 1fr; }
 .tl-label.angles { color: var(--fg); }
+
+/* ── compact layouts (phones, small tablets) ─────────── */
+.mtabs { display: none; }
+.inspector { pointer-events: auto; cursor: pointer; user-select: none; }
+.inspector.collapsed { color: var(--fg3); }
+button { white-space: nowrap; }
+
+@media (max-width: 820px), (max-height: 560px) {
+  html, body { height: 100%; }
+  #app { height: 100dvh; }
+  input, select, button, textarea { touch-action: manipulation; }
+
+  .bar { flex-wrap: wrap; gap: 4px 10px; padding: 4px 8px; padding-top: max(4px, env(safe-area-inset-top)); }
+  .bar .sub, .bar .grow { display: none; }
+  .bar .segrow { min-width: 0; flex: 1; }
+  .bar .seg button { height: 26px; font-size: 11px; }
+
+  .mtabs { grid-area: tabs; display: flex; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg1); }
+  .mtabs button { flex: 1; height: 34px; border: 0; border-right: 1px solid var(--line); letter-spacing: 0.12em; text-transform: uppercase; font-size: 10px; color: var(--fg2); }
+  .mtabs button:last-child { border-right: 0; }
+  .mtabs button.on { background: var(--bg2); color: var(--hi); border-bottom: 1px solid var(--fg); }
+
+  #app .panel.left, #app .panel.right { grid-area: panel; border: 0; display: none; }
+  #app.show-left .panel.left { display: flex; overflow-y: auto; }
+  #app.show-right .panel.right { display: block; }
+  .panel.left textarea { flex: 0 0 auto; height: 26dvh; min-height: 110px; }
+  .enc-table { min-height: 240px; }
+  .panel.right { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+
+  /* larger touch targets */
+  .row { min-height: 32px; }
+  button, .btn { height: 30px; padding: 0 10px; }
+  .seg button { height: 30px; }
+  input[type='number'], select { height: 30px; }
+  .row.num input[type='number'] { width: 66px; }
+  input[type='range'] { height: 30px; }
+  input[type='range']::-webkit-slider-thumb { width: 14px; height: 22px; margin-top: -11px; }
+  input[type='range']::-moz-range-thumb { width: 14px; height: 22px; }
+  input[type='checkbox'] { width: 18px; height: 18px; }
+  .trow { height: 26px; line-height: 26px; }
+  .row.ord button { height: 28px; padding: 0 12px; }
+  .row.plane input.ang { width: 60px; }
+  .row.plane input.spd { width: 48px; }
+
+  .hud { font-size: 10px; }
+  .hud.bottom { left: 8px; right: 8px; bottom: 6px; }
+  .inspector { background: rgba(0, 0, 0, 0.9); right: 6px; top: 26px; font-size: 9px; max-width: calc(100% - 12px); max-height: calc(100% - 60px); overflow: auto; }
+  .hud.top { right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .toast { bottom: auto; top: 30px; left: 8px; right: 8px; white-space: normal; }
+
+  .timeline { grid-template-columns: 1fr; gap: 6px; padding: 6px 8px; }
+  .tl-transport { gap: 6px; }
+  .tl-transport button { flex: 1; }
+  .tl-opts { flex-direction: column; }
+  .tl-label, .tl-label.angles { white-space: normal; font-size: 10px; }
+  .tl-slider .tslider { height: 32px; }
+}
+
+/* portrait phones: view on top, panel below */
+@media (max-width: 820px) and (orientation: portrait), (max-width: 560px) {
+  #app {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 44dvh auto auto minmax(0, 1fr);
+    grid-template-areas: 'bar' 'stage' 'bottom' 'tabs' 'panel';
+  }
+  .panel.bottom { border-top: 1px solid var(--line); }
+  .tl-opts .segrow, .tl-opts .row { min-height: 30px; }
+}
+
+/* landscape phones: view left, panel right */
+@media (max-height: 560px) and (orientation: landscape) and (min-width: 561px) {
+  #app {
+    grid-template-columns: 1fr minmax(280px, 40%);
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+    grid-template-areas: 'bar bar' 'stage tabs' 'stage panel' 'bottom panel';
+  }
+  .stage { min-height: 0; }
+  .timeline { grid-template-columns: auto 1fr; }
+  .tl-opts { display: none; }
+  .panel.bottom { border-right: 1px solid var(--line); }
+  #app .panel.left, #app .panel.right { border-left: 1px solid var(--line); }
+}

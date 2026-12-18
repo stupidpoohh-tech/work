@@ -51,7 +51,7 @@ export function startApp(root: HTMLElement): void {
   const modeSwitch = segmented<LabMode>({
     label: '',
     options: [
-      { value: 'transform3d', label: '1–3 · spatial transformation' },
+      { value: 'transform3d', label: '1–3 · 3D transform' },
       { value: 'hyper4d', label: '4 · 4D projection' },
     ],
     get: () => store.config.mode,
@@ -66,7 +66,30 @@ export function startApp(root: HTMLElement): void {
     modeSwitch.el,
   );
   const bottom = h('footer', { class: 'panel bottom' });
-  root.append(header, left, stage, right, bottom);
+
+  // Compact layouts (phones): one side panel at a time, chosen with tabs.
+  const tabText = h('button', { type: 'button' }, 'text · encoding');
+  const tabControls = h('button', { type: 'button' }, 'controls');
+  const mtabs = h('nav', { class: 'mtabs' }, tabText, tabControls);
+  const showPanel = (which: 'left' | 'right') => {
+    root.classList.toggle('show-left', which === 'left');
+    root.classList.toggle('show-right', which === 'right');
+    tabText.classList.toggle('on', which === 'left');
+    tabControls.classList.toggle('on', which === 'right');
+  };
+  tabText.addEventListener('click', () => showPanel('left'));
+  tabControls.addEventListener('click', () => showPanel('right'));
+  showPanel('right');
+  root.append(header, left, stage, right, bottom, mtabs);
+
+  // The inspector can be collapsed to its title line (collapsed by default on small screens).
+  const compact = window.matchMedia('(max-width: 820px), (max-height: 560px)');
+  if (compact.matches) inspector.classList.add('collapsed');
+  inspector.addEventListener('click', () => {
+    inspector.classList.toggle('collapsed');
+    inspectorDirty = true;
+    updateInspector();
+  });
 
   // ── engines ──
   const renderer = new SculptureRenderer(canvas);
@@ -326,7 +349,7 @@ export function startApp(root: HTMLElement): void {
     lastOrderDelta = hyper.orderDelta(h4, store.compareDefaultOrder ? h4.rotation.order : DEFAULT_ORDER);
     const o = lastOverlap;
     const lines = [
-      'INFORMATION LOSS INSPECTOR',
+      `${inspector.classList.contains('collapsed') ? '▸' : '▾'} INFORMATION LOSS INSPECTOR`,
       `characters          ${enc.chars.length}`,
       `distinct characters ${enc.distinct.length}${enc.n > 1 ? `  (units N=${enc.n}: ${enc.count})` : ''}`,
       `4D coordinates      ${hyper.count}`,
@@ -338,7 +361,7 @@ export function startApp(root: HTMLElement): void {
       `tolerance           ${tolLabel}`,
       `order Δ vs ${store.compareDefaultOrder ? 'custom ' : 'default'}   mean ${lastOrderDelta.mean.toFixed(4)}  max ${lastOrderDelta.max.toFixed(4)}`,
     ];
-    inspector.textContent = lines.join('\n');
+    inspector.textContent = inspector.classList.contains('collapsed') ? lines[0] : lines.join('\n');
   };
 
   const updateHud = () => {
