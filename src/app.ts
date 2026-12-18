@@ -33,6 +33,13 @@ import { buildSurfaceTransport } from './ui/surfaceTransport';
 import { advance as advancePlayback } from './transformation/player';
 import { autoDomain, densityCPU } from './shader/fieldMath';
 import { fullWindow, matrixCPU } from './shader/recurrenceMath';
+import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { SculptureView, drawSections } from './sculpture/sculptureView';
+import type { ViewInput } from './sculpture/sculptureView';
+import type { SculptMode } from './state/config';
+import { toSTL } from './sculpture/exportMesh';
+import { buildSculpturePanel } from './ui/sculpturePanel';
+import { buildMaterialTimeline } from './ui/materialTimeline';
 
 /**
  * Controller. Two laboratory modes share encoding, rendering and observation:
@@ -52,6 +59,10 @@ import { fullWindow, matrixCPU } from './shader/recurrenceMath';
  *    surface    relief / crease / perforation (fragment mask)
  *    projection shadows of a solid on receiver planes (light ≠ camera)
  * A comparison view runs the same pipeline (GeometryPipeline) on input B/C/D.
+ *
+ * Phase 6 sculpture studio (SculptureView) turns the same xyz + encoding into
+ * solid meshes in a worker (volume → voxel / isosurface, strata, subtraction,
+ * relief / crease geometry). The displayed mesh is the exported mesh.
  */
 export function startApp(root: HTMLElement): void {
   const store = new Store(SAMPLES[0].text, defaultConfig());
@@ -63,7 +74,8 @@ export function startApp(root: HTMLElement): void {
   const rightHyper = h('div', { class: 'modebox' });
   const rightCommon = h('div', { class: 'modebox' });
   const rightStudio = h('div', { class: 'modebox' });
-  right.append(rightStudio, rightTransform, rightHyper, rightCommon);
+  const rightSculpt = h('div', { class: 'modebox' });
+  right.append(rightSculpt, rightStudio, rightTransform, rightHyper, rightCommon);
   const canvas = h('canvas', { class: 'view' });
   const hudTop = h('div', { class: 'hud top' });
   const hudSel = h('div', { class: 'hud bottom' });
@@ -71,7 +83,9 @@ export function startApp(root: HTMLElement): void {
   const splitLabelA = h('div', { class: 'splitlabel a' });
   const splitLabelB = h('div', { class: 'splitlabel b' });
   const splitLine = h('div', { class: 'splitline' });
-  const stage = h('main', { class: 'stage' }, canvas, splitLine, splitLabelA, splitLabelB, hudTop, hudSel, inspector);
+  const sectionCanvas = h('canvas', { class: 'sections2d', width: '520', height: '520', title: 'geometric sections (click to enlarge)' });
+  sectionCanvas.addEventListener('click', () => sectionCanvas.classList.toggle('large'));
+  const stage = h('main', { class: 'stage' }, canvas, splitLine, splitLabelA, splitLabelB, hudTop, hudSel, inspector, sectionCanvas);
   const modeSwitch = segmented<LabMode>({
     label: '',
     options: [
@@ -88,6 +102,7 @@ export function startApp(root: HTMLElement): void {
       { value: 'shader', label: 'shader' },
       { value: 'surface', label: 'surface' },
       { value: 'projection', label: 'projection' },
+      { value: 'sculpture', label: 'sculpture' },
     ],
     get: () => store.config.studio.mode,
     set: (v) => store.update('studio', (c) => (c.studio.mode = v)),
@@ -314,6 +329,185 @@ export function startApp(root: HTMLElement): void {
 
   const usesSurface = () => S().mode === 'surface' || (S().mode === 'projection' && S().shadow.target !== 'geometry');
 
+  // ── Phase 6: sculpture studio ──
+  const isSculpt = () => S().mode === 'sculpture';
+  const SC = () => store.config.sculpture;
+  let viewA: SculptureView | null = null;
+  let viewB: SculptureView | null = null;
+  let sculptPlaying = false;
+  let sculptReframe = false;
+  let lastFitRadius = 0;
+  const modeB = (): SculptMode => { const m = SC().compare.mode; return m === 'same' ? SC().mode : m; };
+  const ensureViewA = () => {
+    if (!viewA) {
+      viewA = new SculptureView('A', webgl, renderer.scene, renderer.root);
+      viewA.onUpdate = () => onSculptResult('A');
+    }
+    return viewA;
+  };
+  const ensureViewB = () => {
+    const sc = ensureSecond();
+    if (!viewB) {
+      viewB = new SculptureView('B', webgl, sc.sculpture.scene, sc.sculpture.root);
+      viewB.onUpdate = () => onSculptResult('B');
+    }
+    return viewB;
+  };
+  const releaseViewB = () => {
+    viewB?.dispose();
+    viewB = null;
+    second?.sculpture.root && (second.sculpture.root.visible = true);
+  };
+  const inputA = (): ViewInput => ({ enc, pos: shown(), mask: shownMask() });
+  const inputB = (): ViewInput =>
+    SC().compare.input === 'primary' || !second ? inputA() : { enc: second.pipe.enc, pos: second.pipe.pos, mask: second.pipe.mask };
+  /** Shared normalization basis / lattice for the comparison view (volume modes). */
+  const sharedB = () => {
+    const a = viewA?.result;
+    if (!S().input.syncNormalization || !a || !a.domain) return null;
+    const vol = (m: SculptMode) => m === 'voxel' || m === 'isosurface' || (m === 'subtraction' && SC().subtraction.kind === 'volume');
+    if (!vol(a.mode) || !vol(modeB())) return null;
+    return { domain: a.domain, reference: a.reference };
+  };
+  const scheduleSculpt = (force = false) => {
+    if (!isSculpt()) return;
+    ensureViewA().schedule(store.config, SC().mode, inputA(), null, sculptPlaying, force);
+    if (comparing()) ensureViewB().schedule(store.config, modeB(), inputB(), sharedB(), sculptPlaying, force);
+  };
+  const applySculpt = () => {
+    const on = isSculpt();
+    viewA?.apply(store.config, SC().mode, on);
+    viewB?.apply(store.config, modeB(), on && comparing());
+    updateSectionCanvas();
+    updateSculptInspector();
+    if (on) updateHud();
+    dirty = true;
+  };
+  const onSculptResult = (which: 'A' | 'B') => {
+    if (which === 'A' && comparing() && isSculpt()) ensureViewB().schedule(store.config, modeB(), inputB(), sharedB(), sculptPlaying);
+    applySculpt();
+    if (which === 'A') sculptPanel.setValidation();
+    // refit when the object changed scale a lot (e.g. exploded / separated layers), if auto-fit is on
+    if (which === 'A' && viewA?.result && viewA.result.stats.faces > 0 && store.config.observation.autoFit && !sculptPlaying) {
+      const rad = viewA.layer.bounds().radius;
+      if (lastFitRadius > 0 && (rad > lastFitRadius * 1.8 || rad < lastFitRadius * 0.4)) sculptReframe = true;
+    }
+    if (sculptReframe && which === 'A' && viewA?.result && viewA.result.stats.faces > 0) {
+      sculptReframe = false;
+      lastFitRadius = viewA.layer.bounds().radius;
+      fitBounds();
+      observer.fit();
+      observer2.setPose(observer.getPose());
+    }
+  };
+  const updateSectionCanvas = () => {
+    const sec = viewA?.sections ?? [];
+    const on = isSculpt() && sec.length > 0;
+    sectionCanvas.style.display = on ? '' : 'none';
+    if (on) drawSections(sectionCanvas, sec, viewA!.layer.bounds().radius, SC().render.background !== 'white');
+  };
+  const updateSculptInspector = () => {
+    if (!isSculpt()) return;
+    inspector.style.display = '';
+    const col = inspector.classList.contains('collapsed');
+    let text = viewA ? viewA.inspector(col, comparing() ? 'A' : '') : '▸ GEOMETRY INSPECTOR';
+    if (!col && comparing() && viewB) text += '\n\n' + viewB.inspector(false, `B · ${modeB()}`).split('\n').slice(1).join('\n');
+    inspector.textContent = text;
+  };
+  const download = (data: BlobPart, name: string, type: string) => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([data], { type }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+  const exportName = (ext: string) => {
+    const r = viewA?.result;
+    return `sculpture-${r?.mode ?? 'none'}-${textHash(store.text)}-${viewA?.job?.resolution ?? 0}.${ext}`;
+  };
+  const sculptMesh = () => {
+    const r = viewA?.result;
+    if (!r || r.stats.faces === 0) {
+      flash('no mesh to export');
+      return null;
+    }
+    if (viewA!.isPreview) flash('exporting a preview build — wait for the final resolution for full detail');
+    return r;
+  };
+  const sculptPanel = buildSculpturePanel(rightSculpt, store, {
+    lockReference: () => {
+      const r = viewA?.result;
+      if (!r || r.rawMax === null) return flash('no volume field (voxel / isosurface / subtracted volume only)');
+      store.update('sculpt', (c) => {
+        c.sculpture.volume.normalization = 'fixed';
+        c.sculpture.volume.reference = Math.max(1e-6, +r.rawMax!.toPrecision(6));
+      });
+      flash(`fixed reference = ${r.rawMax.toPrecision(6)} (current raw maximum)`);
+    },
+    exportSTL: () => {
+      const r = sculptMesh();
+      if (r) download(toSTL(r.mesh, `f(r,o)m ${r.mode} ${textHash(store.text)}`), exportName('stl'), 'model/stl');
+    },
+    exportGLB: () => {
+      const r = sculptMesh();
+      if (!r) return;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(r.mesh.positions, 3));
+      g.setIndex(new THREE.BufferAttribute(r.mesh.indices, 1));
+      if (r.normals) g.setAttribute('normal', new THREE.BufferAttribute(r.normals, 3));
+      else g.computeVertexNormals();
+      const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.9, metalness: 0 }));
+      m.name = `f(r,o)m ${r.mode}`;
+      new GLTFExporter().parse(
+        m,
+        (out) => {
+          download(out as ArrayBuffer, exportName('glb'), 'model/gltf-binary');
+          g.dispose();
+          (m.material as THREE.Material).dispose();
+        },
+        (err) => flash(`GLB export failed: ${String(err)}`),
+        { binary: true },
+      );
+    },
+    saveSections: () => {
+      const sec = viewA?.sections ?? [];
+      if (!sec.length) return flash('no sections: choose the section observation (or the section sweep)');
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = 2048;
+      drawSections(cv, sec, viewA!.layer.bounds().radius, SC().render.background !== 'white');
+      const a = document.createElement('a');
+      a.href = cv.toDataURL('image/png');
+      a.download = `sections-${SC().section.axis}-${textHash(store.text)}.png`;
+      a.click();
+    },
+    validation: () => viewA?.validation() ?? null,
+  });
+  const setSculptT = (t: number) => {
+    SC().timeline.t = Math.min(1, Math.max(0, t));
+    materialTimeline.refresh();
+    scheduleSculpt();
+    applySculpt();
+  };
+  const setSculptPlaying = (on: boolean) => {
+    sculptPlaying = on;
+    materialTimeline.setPlaying(on);
+    if (!on) scheduleSculpt();
+  };
+  const materialTimeline = buildMaterialTimeline(store, {
+    toggle: () => {
+      const tl = SC().timeline;
+      if (!sculptPlaying && tl.loop === 'once' && ((tl.direction > 0 && tl.t >= 1) || (tl.direction < 0 && tl.t <= 0))) tl.t = tl.direction > 0 ? 0 : 1;
+      setSculptPlaying(!sculptPlaying);
+    },
+    reverse: () => {
+      SC().timeline.direction = SC().timeline.direction > 0 ? -1 : 1;
+      materialTimeline.refresh();
+    },
+    setT: (t) => setSculptT(t),
+    snapshot: () => exportPNG(),
+  });
+  bottom.append(materialTimeline.el);
+
   // ── Phase 5: comparison view ──
   const ensureSecond = () => {
     if (!second) second = { pipe: new GeometryPipeline(), sculpture: new SculptureRenderer(webgl), studio: null, colors: new Float32Array(0) };
@@ -459,6 +653,10 @@ export function startApp(root: HTMLElement): void {
     }
     p5Dirty = false;
     dirty = true;
+    if (isSculpt()) {
+      scheduleSculpt();
+      applySculpt();
+    }
     updateHud();
   };
 
@@ -530,6 +728,13 @@ export function startApp(root: HTMLElement): void {
 
   /** Camera framing bounds for the current mode (excluded points ignored). */
   const fitBounds = () => {
+    if (isSculpt()) {
+      const b = viewA?.result ? viewA.layer.bounds() : studio.bounds(S());
+      observer.setBounds(b);
+      observer2.setBounds(b);
+      updateAxes();
+      return;
+    }
     if (S().mode !== 'geometry') {
       observer.setBounds(studio.bounds(S()));
       observer2.setBounds(studio.bounds(S()));
@@ -575,6 +780,11 @@ export function startApp(root: HTMLElement): void {
   let lastOrderDelta: { mean: number; max: number } | null = null;
   const updateInspector = () => {
     inspectorDirty = false;
+    inspector.classList.toggle('sculpt', isSculpt());
+    if (isSculpt()) {
+      updateSculptInspector();
+      return;
+    }
     if (!isHyper() || !hyperResult) {
       inspector.style.display = 'none';
       return;
@@ -643,7 +853,10 @@ export function startApp(root: HTMLElement): void {
       const tr = store.config.transformation;
       hudTop.textContent = `t ${(tr.t * 100).toFixed(1)}%   ${store.config.observation.projection}   N=${enc.n}`;
     }
-    if (S().mode !== 'geometry') {
+    if (isSculpt()) {
+      const t = SC().timeline;
+      hudTop.textContent += `\nSCULPTURE · ${SC().mode} · ${SC().observation} · t ${(t.t * 100).toFixed(1)}%${viewA?.client.working ? ' · building…' : ''}${viewA?.isPreview ? ' · preview' : ''}\n${viewA?.layer.info ?? ''}`;
+    } else if (S().mode !== 'geometry') {
       const r = canvas.getBoundingClientRect();
       const agg = studio.displayAggregation(observer.camera, comparing() ? r.width / 2 : r.width, r.height);
       hudTop.textContent += `\n${S().mode.toUpperCase()} · ${studio.info}${agg ? `\n${agg}` : ''}\n${describeCapabilities(caps)}`;
@@ -687,9 +900,18 @@ export function startApp(root: HTMLElement): void {
     rightTransform.style.display = hy ? 'none' : '';
     rightHyper.style.display = hy ? '' : 'none';
     const surf = usesSurface();
-    timeline.el.style.display = hy || surf ? 'none' : '';
-    hyperTransport.el.style.display = hy && !surf ? '' : 'none';
+    const sc = isSculpt();
+    timeline.el.style.display = hy || surf || sc ? 'none' : '';
+    hyperTransport.el.style.display = hy && !surf && !sc ? '' : 'none';
     surfaceTransport.el.style.display = surf ? '' : 'none';
+    materialTimeline.el.style.display = sc ? '' : 'none';
+    rightSculpt.style.display = sc ? '' : 'none';
+    sculptPanel.refresh();
+    materialTimeline.refresh();
+    if (!sc) {
+      sectionCanvas.style.display = 'none';
+      if (sculptPlaying) setSculptPlaying(false);
+    }
     modeSwitch.refresh();
     studioSwitch.refresh();
     studioPanel.refresh();
@@ -721,7 +943,13 @@ export function startApp(root: HTMLElement): void {
   function applyAll(fromFile: boolean): void {
     surfacePlaying = false;
     surfaceTransport.setPlaying(false);
-    if (!comparing()) releaseSecond();
+    sculptPlaying = false;
+    materialTimeline.setPlaying(false);
+    sculptReframe = true;
+    if (!comparing()) {
+      releaseViewB();
+      releaseSecond();
+    }
     leftPanel.refresh();
     recomputeEncoding();
     recomputeStructures();
@@ -742,7 +970,11 @@ export function startApp(root: HTMLElement): void {
     if (fromFile && store.config.observation.camera) {
       fitBounds();
       observer.setPose(store.config.observation.camera);
+      sculptReframe = false;
     }
+    sculptPanel.refresh();
+    scheduleSculpt(true);
+    applySculpt();
     observer2.setPose(observer.getPose());
     timeline.refresh();
     hyperTransport.refresh();
@@ -757,7 +989,10 @@ export function startApp(root: HTMLElement): void {
       if (resolveKind(S().input.primary) !== primaryText) scopes.add('encoding');
       secondTextDirty = true;
       p5Dirty = true;
-      if (!comparing()) releaseSecond();
+      if (!comparing()) {
+        releaseViewB();
+        releaseSecond();
+      }
       if (!S().input.syncCamera) observer2.setPose(observer.getPose());
       resize();
     }
@@ -770,8 +1005,22 @@ export function startApp(root: HTMLElement): void {
       }
       reframe = true;
       p5Dirty = true;
+      if (isSculpt()) sculptReframe = true;
+      else applySculpt();
+      updateInspector();
     }
     if (has('field') || has('surface') || has('shadow')) p5Dirty = true;
+    if (has('sculpt')) {
+      if (isSculpt() && viewA?.result && viewA.result.mode !== SC().mode) sculptReframe = true;
+      scheduleSculpt();
+      applySculpt();
+      studioPanel.refresh();
+    }
+    if (has('sculptView') || has('sculptRender')) applySculpt();
+    if (has('sculpt') || has('sculptView') || has('sculptRender') || has('studio')) {
+      sculptPanel.refresh();
+      materialTimeline.refresh();
+    }
     if (has('studio') || has('field') || has('surface') || has('shadow') || has('input')) studioPanel.refresh();
     if (has('text') || has('encoding')) {
       recomputeEncoding();
@@ -867,7 +1116,9 @@ export function startApp(root: HTMLElement): void {
     if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return;
     if (e.code === 'Space') {
       e.preventDefault();
-      if (usesSurface()) {
+      if (isSculpt()) {
+        materialTimeline.el.querySelector<HTMLButtonElement>('.tl-transport button:nth-child(2)')?.click();
+      } else if (usesSurface()) {
         surfaceTransport.toggle();
       } else if (isHyper()) {
         store.rotating = !store.rotating;
@@ -957,6 +1208,13 @@ export function startApp(root: HTMLElement): void {
       surfaceDir = next.direction;
       setProgress(next.t);
     }
+    if (sculptPlaying && isSculpt()) {
+      const tl = SC().timeline;
+      const next = advancePlayback({ t: tl.t, playing: true, direction: tl.direction, loop: tl.loop, speed: tl.speed }, dt);
+      tl.direction = next.direction;
+      setSculptT(next.t);
+      if (!next.playing) setSculptPlaying(false);
+    }
     if (p5Dirty) updatePhase5();
     if (dirty) {
       renderAll();
@@ -989,6 +1247,13 @@ export function startApp(root: HTMLElement): void {
       },
       enc: () => enc,
       shown: () => shown(),
+      get viewA() {
+        return viewA;
+      },
+      get viewB() {
+        return viewB;
+      },
+      setSculptT: (t: number) => setSculptT(t),
       flush: () => {
         store.flush();
         updatePhase5();

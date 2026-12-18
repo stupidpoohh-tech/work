@@ -50,6 +50,10 @@ export function buildStudioPanel(root: HTMLElement, store: Store, hooks: StudioP
 
   // predicates
   const usesDensity = (s: StudioConfig) => {
+    if (s.mode === 'sculpture') {
+      const sc = store.config.sculpture;
+      return sc.mode === 'relief' || (sc.mode === 'subtraction' && sc.subtraction.kind === 'plate');
+    }
     if (s.mode === 'shader') return s.shader === 'density' || (s.shader === 'contour' && s.contour.source === 'density');
     if (s.mode === 'surface') return s.surface !== 'crease' && s.surfaceSource === 'density';
     if (s.mode === 'projection') return (s.shadow.target === 'relief' || s.shadow.target === 'perforation') && s.surfaceSource === 'density';

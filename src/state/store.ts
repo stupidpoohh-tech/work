@@ -18,7 +18,7 @@ export type ChangeScope =
   | 'field'
   | 'surface'
   | 'shadow'
-  | 'input'
+  | 'input' | 'sculpt' | 'sculptView' | 'sculptRender'
   | 'all';
 
 type Listener = (scopes: Set<ChangeScope>) => void;

@@ -212,6 +212,20 @@ textarea.other { width: 100%; height: 54px; resize: vertical; background: var(--
 .splitlabel.a { left: 10px; }
 .splitlabel.b { left: calc(50% + 10px); }
 
+
+/* ── Phase 6 sculpture ─────────────────────────────── */
+.bar .segrow.studioswitch { min-width: 460px; }
+.inspector.sculpt { white-space: pre-wrap; max-width: min(400px, 40%); max-height: calc(100% - 70px); overflow: auto; font-size: 9px; line-height: 1.4; background: rgba(0, 0, 0, 0.45); }
+.sections2d { position: absolute; left: 10px; bottom: 30px; width: 180px; height: 180px; border: 1px solid var(--line); cursor: zoom-in; image-rendering: auto; }
+.sections2d.large { width: min(520px, 60%); height: auto; aspect-ratio: 1; cursor: zoom-out; }
+.segrow.wrap .seg { flex-wrap: wrap; }
+.segrow.wrap .seg button { flex: 1 0 30%; }
+.validation { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; font-size: 10px; }
+.validation .val { white-space: normal; line-height: 1.35; color: var(--fg2); }
+.validation .val.warn { color: var(--fg); }
+.validation .val.error { color: var(--hi); }
+.timeline.sculpt .tl-opts .row.num { display: flex; }
+
 /* ── compact layouts (phones, small tablets) ─────────── */
 .mtabs { display: none; }
 .inspector { pointer-events: auto; cursor: pointer; user-select: none; }
@@ -262,6 +276,8 @@ button { white-space: nowrap; }
   .bar .segrow.studioswitch { min-width: 0; flex-basis: 100%; }
   .splitlabel { font-size: 9px; }
   .toast { bottom: auto; top: 30px; left: 8px; right: 8px; white-space: normal; }
+  .sections2d { width: 110px; height: 110px; bottom: 26px; }
+  .inspector.sculpt { max-width: calc(100% - 12px); }
 
   .timeline { grid-template-columns: 1fr; gap: 6px; padding: 6px 8px; }
   .tl-transport { gap: 6px; }

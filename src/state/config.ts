@@ -8,6 +8,9 @@ import type { ArtificialPattern, InputKind } from '../compare/inputs';
 import type { DensityScale, FieldNormalization } from '../shader/fieldMath';
 import type { RecurrenceRelation } from '../shader/recurrenceMath';
 import type { CreaseRule } from '../surface/crease';
+import type { DensityWeight } from '../sculpture/volume';
+import type { SplitMode } from '../sculpture/segments';
+import type { StrataMethod } from '../sculpture/strata';
 
 export type ProjectionMode = 'perspective' | 'orthographic';
 export type RenderMode = 'points' | 'sequential' | 'recurrence' | 'combined';
@@ -56,7 +59,7 @@ export interface CameraPose {
  * Every rule and parameter that determines a result.
  * Same text + same ExperimentConfig ⇒ identical coordinates and image.
  */
-export type StudioMode = 'geometry' | 'shader' | 'surface' | 'projection';
+export type StudioMode = 'geometry' | 'shader' | 'surface' | 'projection' | 'sculpture';
 export type ShaderMode = 'density' | 'recurrence' | 'contour';
 export type SurfaceMode = 'relief' | 'crease' | 'perforation';
 export type FieldSource = 'density' | 'recurrence';
@@ -168,10 +171,95 @@ export function defaultStudio(): StudioConfig {
   };
 }
 
+/** Phase 6: materialization & computational sculpture. */
+export type SculptMode = 'voxel' | 'isosurface' | 'strata' | 'subtraction' | 'relief' | 'crease';
+export type SculptObservation = 'exterior' | 'interior' | 'section' | 'exploded' | 'shadow' | 'inspect';
+export type SculptMaterial = 'matte' | 'black' | 'ceramic' | 'metal' | 'glass' | 'wireframe' | 'normal';
+export type TimelineProcess = 'build' | 'threshold' | 'section';
+
+export interface SculptureConfig {
+  mode: SculptMode;
+  observation: SculptObservation;
+  /** Lattice resolution while dragging / playing (preview) and at rest. */
+  preview: number;
+  volume: {
+    resolution: number;
+    radius: number;
+    strength: number;
+    axisScale: [number, number, number];
+    weight: DensityWeight;
+    normalization: 'auto' | 'fixed';
+    reference: number;
+  };
+  voxel: { threshold: number; invert: boolean; fill: 'solid' | 'shell'; view: 'all' | 'exterior' | 'interior' | 'half' | 'layers'; size: number };
+  iso: { isovalue: number; smoothing: number; simplify: number; normals: 'smooth' | 'flat' | 'gradient' };
+  strata: {
+    split: SplitMode;
+    segmentLength: number;
+    method: StrataMethod;
+    resolution: number;
+    threshold: number;
+    radius: number;
+    scale: number;
+    thickness: number;
+    spacing: number;
+    rotation: number;
+    loft: boolean;
+    view: 'stack' | 'separated' | 'single' | 'exploded';
+    single: number;
+    explode: number;
+  };
+  subtraction: {
+    kind: 'plate' | 'volume';
+    mode: 'subtractive' | 'additive';
+    style: 'region' | 'holes';
+    threshold: number;
+    holeSize: number;
+    thickness: number;
+    depth: number;
+    invert: boolean;
+    minWall: number;
+    enforceWall: boolean;
+    resolution: number;
+  };
+  /** Relief / crease geometry: Phase 5 parameters (relief.*, crease.*) plus thickness. */
+  surface: { thickness: number; resolution: number };
+  section: { axis: 'x' | 'y' | 'z'; position: number; tilt: number; thickness: number; count: number; spacing: number; clip: boolean };
+  timeline: { process: TimelineProcess; t: number; direction: 1 | -1; loop: LoopMode; speed: number; from: number; to: number };
+  render: { material: SculptMaterial; azimuth: number; elevation: number; intensity: number; shadows: boolean; background: 'black' | 'grey' | 'white' };
+  /** Comparison: second view uses another sculpture mode and/or the comparison input. */
+  compare: { mode: 'same' | SculptMode; input: 'primary' | 'secondary' };
+}
+
+export function defaultSculpture(): SculptureConfig {
+  return {
+    mode: 'isosurface',
+    observation: 'exterior',
+    preview: 40,
+    volume: { resolution: 72, radius: 0.06, strength: 1, axisScale: [1, 1, 1], weight: 'uniform', normalization: 'auto', reference: 10 },
+    voxel: { threshold: 0.25, invert: false, fill: 'solid', view: 'all', size: 1 },
+    iso: { isovalue: 0.25, smoothing: 0, simplify: 0, normals: 'smooth' },
+    strata: {
+      split: 'sentences', segmentLength: 120, method: 'density', resolution: 96, threshold: 0.2, radius: 0.04,
+      scale: 100, thickness: 0.02, spacing: 0.01, rotation: 0, loft: false, view: 'stack', single: 0, explode: 3,
+    },
+    subtraction: {
+      kind: 'plate', mode: 'subtractive', style: 'region', threshold: 0.4, holeSize: 0.04, thickness: 0.04, depth: 1,
+      invert: false, minWall: 0.01, enforceWall: true, resolution: 256,
+    },
+    surface: { thickness: 0.02, resolution: 160 },
+    section: { axis: 'z', position: 0, tilt: 0, thickness: 0, count: 1, spacing: 0.15, clip: true },
+    timeline: { process: 'build', t: 1, direction: 1, loop: 'once', speed: 1, from: 0.05, to: 0.8 },
+    render: { material: 'matte', azimuth: 135, elevation: 40, intensity: 2.4, shadows: true, background: 'black' },
+    compare: { mode: 'same', input: 'secondary' },
+  };
+}
+
 export interface ExperimentConfig {
   version: 1;
   mode: LabMode;
   studio: StudioConfig;
+  sculpture: SculptureConfig;
   encoding: { n: number };
   mapping: MappingParams;
   transformation: {
@@ -237,6 +325,7 @@ export function defaultConfig(): ExperimentConfig {
     version: 1,
     mode: 'transform3d',
     studio: defaultStudio(),
+    sculpture: defaultSculpture(),
     encoding: { n: 1 },
     mapping: {
       width: 0,

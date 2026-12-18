@@ -118,6 +118,7 @@ export class StudioLayer {
   static activeOf(s: StudioConfig): Active {
     switch (s.mode) {
       case 'geometry':
+      case 'sculpture':
         return 'none';
       case 'shader':
         return s.shader;
@@ -352,7 +353,11 @@ export class StudioLayer {
   private cubeScale = 2;
 
   private updateLights(s: StudioConfig, input: StudioInput, parts: string[]): void {
-    if (s.mode === 'geometry' || (s.mode === 'shader')) return;
+    if (s.mode === 'geometry' || s.mode === 'shader' || s.mode === 'sculpture') {
+      // the Phase 6 layer brings its own lights
+      if (s.mode === 'sculpture') this.ambient.visible = this.sun.visible = this.lamp.visible = false;
+      return;
+    }
     this.ambient.visible = true;
     if (s.mode === 'projection' && s.shadow.target === 'geometry') {
       this.cubeScale = s.shadow.cube;
