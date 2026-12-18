@@ -1,6 +1,20 @@
 import type { ExperimentConfig } from './config';
 
-export type ChangeScope = 'text' | 'encoding' | 'mapping' | 'structure' | 't' | 'playback' | 'observation' | 'rendering' | 'all';
+export type ChangeScope =
+  | 'text'
+  | 'encoding'
+  | 'mapping'
+  | 'structure'
+  | 't'
+  | 'playback'
+  | 'observation'
+  | 'rendering'
+  | 'mode'
+  | 'hyperNorm'
+  | 'hyperRotation'
+  | 'hyperProjection'
+  | 'hyperInspector'
+  | 'all';
 
 type Listener = (scopes: Set<ChangeScope>) => void;
 
@@ -14,6 +28,10 @@ export class Store {
   config: ExperimentConfig;
   /** Runtime-only playback flag (not part of the saved experiment). */
   playing = false;
+  /** Runtime-only: 4D auto rotation running (per-plane switches are saved). */
+  rotating = false;
+  /** Runtime-only: render with the default rotation order for A/B comparison. */
+  compareDefaultOrder = false;
   private listeners: Listener[] = [];
   private pending = new Set<ChangeScope>();
   private scheduled = false;

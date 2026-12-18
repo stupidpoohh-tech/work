@@ -1,7 +1,7 @@
 import type { EncodingField } from '../encoding/types';
 import { LAYOUTS, LAYOUT_IDS, resolveWidth } from '../mapping/layouts';
 import type { Basis, LayoutId, NormalizationMode, Source } from '../mapping/types';
-import type { ProjectionMode, RenderMode } from '../state/config';
+import type { ColorMode, Palette, ProjectionMode, RenderMode } from '../state/config';
 import type { Store } from '../state/store';
 import type { ViewPreset } from '../projection/observer';
 import type { Control } from './controls';
@@ -37,7 +37,12 @@ const BASIS_OPTS: { value: Basis; label: string }[] = [
   { value: 'encoded', label: 'S·C·R·D' },
 ];
 
-export function buildRightPanel(root: HTMLElement, store: Store, hooks: RightPanelHooks): () => void {
+/**
+ * Builds the Phase 1–3 sections into `roots.transform` and the sections
+ * shared by both lab modes (rendering, observation, experiment) into `roots.common`.
+ */
+export function buildRightPanel(roots: { transform: HTMLElement; common: HTMLElement }, store: Store, hooks: RightPanelHooks): () => void {
+  const root = roots.transform;
   const controls: Control[] = [];
   const add = <T extends Control>(c: T): T => {
     controls.push(c);
@@ -151,18 +156,34 @@ export function buildRightPanel(root: HTMLElement, store: Store, hooks: RightPan
 
   // ── Rendering ─────────────────────────────────────────────────
   const rd = () => cfg().rendering;
-  root.append(
+  const common = roots.common;
+  common.append(
     section(
       'Rendering',
       add(segmented<RenderMode>({ label: '', options: [{ value: 'points', label: 'point' }, { value: 'sequential', label: 'sequence' }, { value: 'recurrence', label: 'recurrence' }, { value: 'combined', label: 'combined' }], get: () => rd().mode, set: (v) => store.update('rendering', () => (rd().mode = v)) })).el,
       add(numberControl({ label: 'point size', min: 0.5, max: 12, step: 0.1, get: () => rd().pointSize, set: (v) => store.update('rendering', () => (rd().pointSize = Math.max(0.1, v))) })).el,
       add(numberControl({ label: 'point α', min: 0.02, max: 1, step: 0.01, get: () => rd().pointOpacity, set: (v) => store.update('rendering', () => (rd().pointOpacity = v)) })).el,
       add(numberControl({ label: 'line α', min: 0.01, max: 1, step: 0.01, get: () => rd().lineOpacity, set: (v) => store.update('rendering', () => (rd().lineOpacity = v)) })).el,
+      add(selectControl<ColorMode>({
+        label: 'colour',
+        options: [
+          { value: 'mono', label: 'monochrome' },
+          { value: 'sequence', label: 'sequence position' },
+          { value: 'S', label: 'S value' },
+          { value: 'C', label: 'C value' },
+          { value: 'R', label: 'R value' },
+          { value: 'D', label: 'D value' },
+          { value: 'hidden', label: 'hidden dimension (4D)' },
+        ],
+        get: () => rd().color,
+        set: (v) => store.update('rendering', () => (rd().color = v)),
+      })).el,
+      add(segmented<Palette>({ label: 'palette', options: [{ value: 'gray', label: 'gray' }, { value: 'ramp', label: 'ramp' }], get: () => rd().palette, set: (v) => store.update('rendering', () => (rd().palette = v)) })).el,
     ),
   );
 
   // ── Observation ───────────────────────────────────────────────
-  root.append(
+  common.append(
     section(
       'Observation',
       add(segmented<ProjectionMode>({ label: '', options: [{ value: 'perspective', label: 'perspective' }, { value: 'orthographic', label: 'orthographic' }], get: () => cfg().observation.projection, set: (v) => store.update('observation', () => (cfg().observation.projection = v)) })).el,
@@ -184,7 +205,7 @@ export function buildRightPanel(root: HTMLElement, store: Store, hooks: RightPan
 
   // ── Experiment ────────────────────────────────────────────────
   let includeText = true;
-  root.append(
+  common.append(
     section(
       'Experiment',
       add(checkbox('include text in file', () => includeText, (v) => (includeText = v))).el,
@@ -204,7 +225,7 @@ export function buildRightPanel(root: HTMLElement, store: Store, hooks: RightPan
     ruleTo.textContent = LAYOUTS[tr().to.layout].rule;
   };
   store.subscribe((scopes) => {
-    if (scopes.has('structure') || scopes.has('text') || scopes.has('encoding')) {
+    if (scopes.has('structure') || scopes.has('text') || scopes.has('encoding') || scopes.has('all')) {
       ruleFrom.textContent = LAYOUTS[tr().from.layout].rule;
       ruleTo.textContent = LAYOUTS[tr().to.layout].rule;
       for (const c of controls) c.refresh();

@@ -134,6 +134,11 @@ export class Observer {
     this.onChange?.();
   }
 
+  /** Allow or lock orbit rotation (locked for direct 4D → 2D observation). */
+  setRotateEnabled(v: boolean): void {
+    this.controls.enableRotate = v;
+  }
+
   reset(): void {
     this.setView('front');
   }

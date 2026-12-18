@@ -1,4 +1,4 @@
-# The Other Work (가제)
+# f(r,o)m
 
 글쓴이가 문자를 선택·배열하며 의도하지 않게 만든 수학적 배열을 해체하고, 다른 차원에 배치해 관측하는 생성 조형 실험 환경입니다. 모든 처리는 브라우저 안에서 이루어지며 외부 API·서버·데이터베이스를 사용하지 않습니다.
 
@@ -36,7 +36,8 @@ text ─encoding→ EncodedText ─mapping→ from / to 좌표 ─transformation
 | `src/rendering/` | 공유 BufferAttribute 하나로 점·순차선·재귀선·강조를 그림 |
 | `src/export/` | 인코딩 CSV·JSON, 실험 파일(JSON) 저장·불러오기, 텍스트 해시 |
 | `src/state/` | 직렬화 가능한 `ExperimentConfig`와 변경 범위 단위 갱신 |
-| `src/ui/` | 좌측(텍스트·인코딩 표), 우측(변수), 하단(타임라인) |
+| `src/hyper/` | Phase 4: 4D 벡터·4×4 행렬, 6평면 회전, 4D 정규화, 4D 투영, 중첩 측정, 프리셋 |
+| `src/ui/` | 좌측(텍스트·인코딩 표), 우측(변수), 하단(타임라인 / 4D 회전 트랜스포트) |
 
 수학적 데이터(`EncodedText`, `Float32Array` 좌표)와 렌더링 객체(Three.js)는 분리되어 있습니다. 4D 회전, GLSL, 밀도 투영, 단면, 복셀, Marching Cubes, 3D 내보내기는 좌표 배열이나 `EncodedText`를 입력으로 받는 새 모듈로 추가할 수 있습니다.
 
@@ -79,3 +80,45 @@ text ─encoding→ EncodedText ─mapping→ from / to 좌표 ─transformation
 - 좌측: 텍스트 입력, 표의 행 클릭 또는 텍스트 커서 이동 → 해당 단위와 같은 문자 전체를 3D에서 강조
 - 중앙: 드래그 회전, 휠 확대, 우클릭 드래그 이동, 클릭으로 점 선택, `Space` 재생·정지, `Esc` 선택 해제
 - 하단: 0–100% 슬라이더, 재생·정지·역방향·반복 방식·속도
+
+## Phase 4 · Higher-dimensional Projection
+
+상단에서 `4 · 4D projection` 모드로 전환합니다. 인코딩·렌더링·관측(카메라)은 Phase 1–3과 공유합니다.
+
+```
+raw4 = (S, C, R, D)              인코딩이 바뀔 때만 다시 계산
+base4 = normalize(raw4)          정규화 설정이 바뀔 때만 다시 계산
+rot4 = M(angles, order) · base4  매 프레임, 각도에서 행렬을 새로 구성(누적 오차 없음)
+xyz, mask, hidden = project(rot4)
+```
+
+**정규화** (`src/hyper/normalize4.ts`): raw · min-max · logarithmic · standardization · fixed scale. 축별 통계(min·max·mean·std)를 따로 계산하며 `p = (norm(v) − center + offset) · scale · weight`입니다. 값이 모두 같은 축은 0으로 처리해 0으로 나누지 않습니다. `lock as reference`는 현재 텍스트의 통계를 저장해 다른 텍스트에도 같은 기준을 적용합니다(실험 JSON에 저장).
+
+**회전** (`src/hyper/rotation.ts`): SC·SR·SD·CR·CD·RD 평면 회전 행렬, 각 −180°…180°. 기본 적용 순서는 SC → SR → SD → CR → CD → RD이며 `M = R(RD)·R(CD)·R(CR)·R(SD)·R(SR)·R(SC)`입니다. 순서는 패널에서 바꿀 수 있고, `show default order (A/B)`와 검사기의 `order Δ`(기본 순서 결과와의 평균·최대 4D 거리)로 비교합니다. 평면마다 자동 회전 여부와 속도(°/s)를 지정합니다.
+
+**투영** (`src/hyper/project4.ts`)
+
+| 방식 | 규칙 |
+|---|---|
+| 4D→3D orthographic | 제외 축 하나를 빼고 나머지 세 축을 x·y·z로 |
+| 4D→3D perspective | `factor = d / (d − w)`. `d − w < near clip`인 점은 위치를 바꾸지 않고 표시에서 제외하며 개수를 표시 |
+| 4D→2D | 선택한 두 축을 x·y로 직접 투영, 카메라는 평면에 고정 |
+| 4D→3D→2D | 4D→3D 결과를 3D 카메라(원근·직교, 별도 설정)로 관측. 중첩은 화면 픽셀 기준으로 측정 |
+
+4D 회전(우측 패널·하단 트랜스포트)과 3D 카메라(화면 드래그·휠·관측 버튼)는 서로 영향을 주지 않습니다.
+
+**색상**: monochrome · sequence position · S · C · R · D · hidden dimension. hidden은 투영에서 빠진 회전 후 좌표값을 현재 프레임의 보이는 점 기준 최소–최대로 명암(gray) 또는 색(ramp)으로 표시합니다. 4D→2D에서 ramp는 첫 번째 제외 축을 색, 두 번째를 밝기로 씁니다.
+
+**프리셋** (`src/hyper/presets.ts`, 조건만 바꾸고 나머지 설정은 유지)
+
+| 프리셋 | 조건 |
+|---|---|
+| 01 Static | 각도 전부 0°, 자동 회전 없음, 기본 순서 |
+| 02 Single Plane | 각도 0°, SD만 20°/s 자동 회전 |
+| 03 Compound Rotation | 각도 0°, SR 13°/s · CD 21°/s · RD 8°/s |
+| 04 Projection Study | 자동 회전 정지, 현재 각도 유지, 투영 방식 순환 |
+| 05 Hidden Dimension | 색상 hidden(gray), 4D→3D orthographic, D 제외 |
+
+**Information Loss Inspector** (화면 우상단): 문자 수, 서로 다른 문자 수, 4D 좌표 수, 서로 다른 4D 좌표 수, 투영 차원, 제외 축, 범위 밖 점 수, 중첩 점 수와 기준 허용오차, 회전 순서 차이. 중첩은 허용오차 크기의 셀로 양자화해 같은 셀에 2점 이상 있는 경우이며, 공간적 측정일 뿐 정보이론적 손실량이 아닙니다. 점을 클릭하면 원본 index·S·C·R·D, 정규화·회전 좌표, 같은 셀에 겹친 단위 목록이 하단에 표시됩니다.
+
+**기타**: `freeze`(자동 회전을 멈추고 현재 형태 유지), `● rec`(관측 화면 WebM 녹화), `png`.
